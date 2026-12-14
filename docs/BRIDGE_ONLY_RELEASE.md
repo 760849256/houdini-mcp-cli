@@ -1,79 +1,48 @@
-# Blib Houdini Bridge Release
+# Blib Houdini Bridge release
 
-This document defines the bridge-only release boundary for the Blib Houdini
-Bridge. It is intentionally narrower than the full Blib Tools repository.
+Use this guide from the standalone **Bridge 0.4.0 source root**. The full
+Blib Tools package already includes Bridge on **Blib AI → Bridge**. Its
+installation package omits development tests and benchmark tools.
 
-## Product Identity
+## Release boundary
 
-Blib Houdini Bridge is a local, auditable Houdini control layer for external
-tools and AI clients.
+The standalone release includes the Houdini service, its standalone shelf,
+the `blib-hou` CLI and the `blib-hou-mcp` stdio adapter. Use
+`tools/validate_bridge_release.py` for the required file list. The source
+distribution includes both shelf definitions, the persistent transport in
+`scripts/python/blib_hou_bridge/stream.py`, the HTTP compatibility path,
+tests and acceptance tools.
 
-It has three parts:
-
-- Bridge server: runs inside Houdini from `toolbar/Blib_Houdini_Bridge.shelf`.
-- CLI client: `blib-hou`, backed by `scripts/cli/blib_hou.py`.
-- MCP adapter: `blib-hou-mcp`, backed by `scripts/python/blib_hou_mcp`.
-
-The product is the bridge. The CLI and MCP adapter are client entry points.
-
-## Release Boundary
-
-Include these paths in a bridge-only source release:
-
-- `Blib_Houdini_Bridge.json`
-- `LICENSE`
-- `CONTRIBUTING.md`
-- `README.md`
-- `toolbar/Blib_Houdini_Bridge.shelf`
-- `icons/bridge.svg`
-- `scripts/python/blib_hou_bridge/`
-- `scripts/python/blib_hou_mcp/`
-- `scripts/python/blib_hou.py`
-- `scripts/cli/blib_hou.py`
-- `scripts/cli/blib_hou_mcp.py`
-- `docs/HOUDINI_MCP.md`
-- `docs/BRIDGE_ONLY_RELEASE.md`
-- `docs/COMPATIBILITY.md`
-- `SECURITY.md`
-- `pyproject.toml`
-- `tools/acceptance_smoke.py`
-- `tools/clean_release_artifacts.py`
-- `tools/install_houdini_package.py`
-- `tools/write_houdini_package.py`
-- `tools/validate_bridge_release.py`
-- `tests/test_blib_hou_bridge.py`
-- `tests/test_blib_hou_mcp.py`
-
-Exclude unrelated Blib production tools, HDA libraries, personal workflow
-artifacts, caches, old backups, and local Codex skill mirrors unless the release
-is intentionally the full Blib Tools package.
+Keep the [MCP guide](HOUDINI_MCP.md), [recovery guide](CONNECTION_RECOVERY.md),
+[task guarantees](TASKS.md), [compatibility matrix](COMPATIBILITY.md),
+[0.4 measurements](V04_PERFORMANCE.md) and [earlier baseline](BRIDGE_LATENCY.md)
+together. Exclude unrelated production tools, HDA libraries, local credentials,
+personal workflow artifacts, caches, backups and local skill mirrors.
 
 ## Install From Source
 
-1. Clone or unpack the release.
-2. Install the Python entry points:
+Clone or unpack the standalone release. From its root, install the Python
+entry points and check the destination for the Houdini package.
 
 ```powershell
 python -m pip install -e .
+python tools/install_houdini_package.py --dry-run
 ```
 
-3. Install or generate a package file for the receiving machine:
+If the destination is correct, run `python tools/install_houdini_package.py`.
+Use `--packages-dir` to choose another Houdini version's packages directory.
+For manual installation, generate a local package with the following command.
 
 ```powershell
-python tools\install_houdini_package.py
 python tools\write_houdini_package.py --output Blib_Houdini_Bridge.local.json
 ```
 
-   `tools\install_houdini_package.py` tries to write
-   `Blib_Houdini_Bridge.json` into a Houdini user packages directory. If no
-   package directory is found, use `tools\write_houdini_package.py`, then put
-   the generated package in a Houdini package directory and rename it to
-   `Blib_Houdini_Bridge.json` if needed. The checked-in
-   `Blib_Houdini_Bridge.json` is a template; do not install it until
-   `BLIB_HOUDINI_BRIDGE` points at the receiver's local release root.
-4. Start Houdini and open the `Blib Bridge` shelf.
-5. Click `Bridge` to start the local server. Bridge starts editable, including
-   Python. Enable **只读** for inspection and previews.
+Copy the generated file to the intended Houdini packages directory as
+`Blib_Houdini_Bridge.json`. The checked-in template needs an absolute
+`BLIB_HOUDINI_BRIDGE` path on the receiving machine.
+
+Restart Houdini and open **Blib Bridge → Bridge**. Bridge starts editable,
+including Python. Enable **只读** for inspection and previews.
 
 ## CLI Smoke
 
@@ -86,10 +55,13 @@ blib-hou manifest
 blib-hou scene-snapshot --path /obj
 ```
 
-The bridge writes its active session to `%TEMP%\blib_hou_bridge\session.json`.
-The CLI reads that file before trying any RPC call.
+If several instances are live, use `blib-hou instances` and place
+`--instance INSTANCE_ID` before each command. See [instance selection](CONNECTION_RECOVERY.md).
 
 ## MCP Smoke
+
+For routine checks, run `blib-hou-mcp --connection` or read
+`houdini://connection/current`. Use `--status` for the full diagnostic checks below.
 
 Print a client config snippet:
 
@@ -130,23 +102,31 @@ permission.
 
 ## Release Gates
 
-Run these checks before publishing:
+Run all tests in the source tree. Build into fresh paths outside that tree,
+then validate the extracted copy. Keep the ZIP hash and its manifest.
 
 ```powershell
-python -m unittest tests.test_blib_hou_bridge tests.test_blib_hou_mcp
-python tools/clean_release_artifacts.py
-python tools/validate_bridge_release.py
-python tools/validate_bridge_release.py --strict
-python tools/validate_bridge_release.py --public --strict
+python -B -m unittest discover -s tests
+python -B tools/build_bridge_candidate.py --output ../bridge-check.zip --extract-to ../bridge-check
+Push-Location ../bridge-check
+try {
+    python tools/validate_bridge_release.py --public --strict
+} finally {
+    Pop-Location
+}
 ```
 
-`tools/clean_release_artifacts.py` removes runtime caches and local workflow
-evidence directories from the release tree. Review any acceptance smoke evidence
-you need before running the cleaner. The default strict validation gate is for
-internal handoff to another Houdini user; public distribution should also pass
-`--public --strict`.
+Check that `pyproject.toml`, the Bridge protocol, the adapter and the candidate
+manifest agree on the version. Review the manifest for private files.
+`tools/clean_release_artifacts.py` removes caches and local workflow evidence
+from a release tree. Preserve necessary evidence before using it.
 
-For a live Houdini smoke, also run:
+Follow the [isolated GUI checks](CONNECTION_RECOVERY.md#reproduce-isolated-acceptance)
+for connection recovery, cancellation and multiple windows. For a transport
+change, repeat the [benchmark](V04_PERFORMANCE.md#reproduction) with the same
+workload on both source roots.
+
+For a live smoke, use a disposable test scene. The last command writes to that scene.
 
 ```powershell
 blib-hou doctor
@@ -163,8 +143,9 @@ A receiver can accept the bridge-only package when these checks are true:
 
 - Houdini loads only the `Blib Bridge` shelf from this package, without the main
   Blib Tools shelves.
-- `blib-hou doctor` finds `%TEMP%\blib_hou_bridge\session.json` and passes RPC
-  health after the shelf server starts.
+- `blib-hou doctor` resolves the selected live instance and passes RPC health.
+- Repeated MCP calls increase the 0.4 host's stream counter with automatic
+  negotiation. The same tools also work when the client forces HTTP.
 - `blib-hou scene-snapshot --path /obj` returns scene context without enabling
   edit mode.
 - A write workflow uses `review_plan -> validate_plan -> run_plan -> verify_plan`
@@ -188,7 +169,7 @@ points to a concrete next action.
 | --- | --- | --- |
 | `session file missing` from `blib-hou doctor` | Houdini is not running, or the Bridge shelf server has not been started. | Start Houdini, open the `Blib Bridge` shelf, click `Bridge`, then rerun `blib-hou doctor`. |
 | RPC health fails after a valid session file | The saved session is stale, or the Houdini-side server stopped. | Click `Bridge` in Houdini to restart the server, then rerun `blib-hou doctor`. |
-| `token or authorization failure` | The CLI/MCP client is using an old session token. | Reread `%TEMP%\blib_hou_bridge\session.json`; do not paste or log the token. |
+| `token or authorization failure` | The CLI/MCP client is using an old session token. | Recheck the selected instance and restart the adapter. Keep tokens private. |
 | `edit mode` blocks a write | Bridge is intentionally read-only. | Review and validate the plan first, then open the `Bridge` panel and enable editing only for the intended write. |
 | `workflow_review_blocked` or validation is not ready | The command list has missing paths, schema errors, or requires edit mode. | Read `review.json` and `validation.json`, fix `plan.json`, then rerun workflow review. |
 | `verification failed` | The post-run scene state does not match the reviewed plan. | Read `proof_report.json`, failed `verification.json` checks, and `rollback_plan.json` if present; draft a repair or rollback plan but do not auto-execute it. |
@@ -200,23 +181,12 @@ reports read mode before handing the scene back to artists.
 
 ## Compatibility
 
-See `docs/COMPATIBILITY.md`. Windows with Houdini 21.0.440 is the first
-validated live-smoke environment. macOS, Linux, older Houdini versions, and
-public PyPI installation remain unvalidated until release notes say otherwise.
+See [docs/COMPATIBILITY.md](COMPATIBILITY.md) for tested combinations.
+Restart Houdini and reload the MCP adapter after updating. If the install
+directory changes, regenerate the standalone package and update client paths.
 
-独立 Bridge 包更新后，请重新运行 `python tools/install_houdini_package.py`，以更新 Houdini package 的搜索路径，然后重启 Houdini。独立安装仍使用 Blib Bridge Shelf；完整 Blib Tools 使用 Blib AI Shelf。
+## Endurance and rollback
 
-## Connection candidate additions
-
-Include scripts/python/blib_hou_bridge/connection.py, docs/CONNECTION_RECOVERY.md,
-tests/test_connection_recovery.py and tools/acceptance_connection.py in the
-0.3.0a1 candidate. Follow the activation and limitations in CONNECTION_RECOVERY.md.
-The historical full-status check above is retained; routine connection probes
-should use blib-hou-mcp --connection or houdini://connection/current.
-
-## Endurance candidate
-
-From the Bridge root, use `python tools/build_bridge_candidate.py --output <new.zip> --extract-to <new-directory>`.
 Use the extracted directory for validation (`python tools/validate_bridge_release.py --public --strict`)
 and the isolated fault and endurance harnesses (`tools/acceptance_faults.py` and `tools/soak_bridge.py`).
 Keep the ZIP hash, the endurance report and its companion integration report together. The endurance

@@ -191,7 +191,7 @@ class StdioClient:
 
 
 def run(executable, gui, samples, report_path, exercise=None):
-    report = {"schema": 1, "scope": "isolated stdio/HTTP/Houdini integration; excludes model latency",
+    report = {"schema": 1, "scope": "isolated stdio/loopback/Houdini integration; excludes model latency",
               "production_scenes_touched": False, "gui_requested": gui, "samples": samples}
     children, clients, handles = [], [], []
     old_runtime = os.environ.get("BLIB_HOU_RUNTIME_DIR")

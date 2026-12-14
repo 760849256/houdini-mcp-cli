@@ -4,13 +4,14 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import os
 import random
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
-from . import auth, history, protocol
+from . import auth, history, protocol, stream
 
 
 class ConnectionError(RuntimeError):
@@ -33,7 +34,8 @@ def scoped(method):
 
 
 class Connection:
-    def __init__(self, session_path=None, instance=None, session_loader=None, poster=None, *, control_code=None, port=None):
+    def __init__(self, session_path=None, instance=None, session_loader=None, poster=None, *, control_code=None, port=None,
+                 transport=None):
         self.session_path = session_path
         self.bound_instance = instance
         self._pinned_instance = instance
@@ -48,14 +50,31 @@ class Connection:
         self._state = "disconnected"
         self._state_lock = threading.RLock()
         self._active_operations = 0
+        self._streams = stream.Pool()
+        self._use_stream = (transport or os.environ.get("BLIB_HOU_TRANSPORT", "auto")).lower() != "http"
+
+    def close(self):
+        self._streams.close()
+        self._health_cache.clear()
+
+    def connected_session(self):
+        # Control codes and explicit descriptor paths may change in place.
+        if self._custom or self.session_path or self.control_code or not self.bound_instance:
+            return None
+        session = self._streams.live_session()
+        if session and self._matches_route(session):
+            return session
+        return None
 
     @contextlib.contextmanager
-    def operation(self):
+    def operation(self, *, session=None):
         depth = getattr(self._local, "depth", 0)
         if depth == 0:
+            if session is not None and not self._matches_route(session):
+                raise ConnectionError("instance_changed", "The selected descriptor does not match this connection.")
             with self._state_lock:
                 self._active_operations += 1
-            self._local.session = None
+            self._local.session = dict(session) if session is not None else None
             self._local.operation_id = protocol.new_request_id()
         self._local.depth = depth + 1
         try:
@@ -94,57 +113,53 @@ class Connection:
                                       [auth.public_session(candidate) for candidate in candidates])
             self.bound_instance = instance
             self._last_generation = None
-            self._health_cache.clear()
+            self.close()
             self._transition("connecting", "explicit_instance_selection")
 
     def match_control_code(self, code, target_instance=None):
-        try:
-            code = auth.normalize_control_code(code)
-        except ValueError as exc:
-            raise ConnectionError("invalid_control_code", str(exc)) from exc
-        matches = [record for record in auth.discover_sessions(self.session_path)
-                   if record.get("control_code") == code and record["availability"] == "available"]
-        if not matches:
-            raise ConnectionError("control_code_offline", "This control code has no live Houdini. Check it in the Bridge control center.")
-        if len(matches) > 1:
-            raise ConnectionError("control_code_ambiguous", "Several Houdinis use this control code. Give them distinct codes.")
-        return code, self._confirm_route(matches[0], target_instance, "control_code")
+        value, instance, _ = self.resolve_route("control_code", code, target_instance)
+        return value, instance
 
     def match_port(self, port, target_instance=None):
-        try:
-            port = auth.normalize_port(port)
-        except ValueError as exc:
-            raise ConnectionError("invalid_port", str(exc)) from exc
-        matches = [record for record in auth.discover_sessions(self.session_path)
-                   if record["port"] == port and record["availability"] == "available"]
-        if not matches:
-            raise ConnectionError("port_offline", "No live Houdini Bridge is registered at this port.")
-        if len(matches) > 1:
-            raise ConnectionError("port_ambiguous", "Several Bridge records claim this port. Verify the intended Houdini.")
-        return port, self._confirm_route(matches[0], target_instance, "port")
+        value, instance, _ = self.resolve_route("port", port, target_instance)
+        return value, instance
 
-    def _confirm_route(self, session, target_instance, route):
-        instance = auth.session_key(session)
+    def resolve_route(self, route, value, target_instance=None, *, allow_offline=False):
+        """Return one validated descriptor for this operation, never cache it between calls."""
+        normalize = {"port": auth.normalize_port, "control_code": auth.normalize_control_code}[route]
+        try:
+            value = normalize(value)
+        except ValueError as exc:
+            raise ConnectionError(f"invalid_{route}", str(exc)) from exc
+        matches = [record for record in auth.discover_sessions(self.session_path)
+                   if record.get(route) == value and record["availability"] == "available"]
+        if len(matches) > 1:
+            raise ConnectionError(f"{route}_ambiguous", f"Several Bridge records claim this {route}. Verify the intended Houdini.")
+        session = matches[0] if matches else None
+        if session is None and not (allow_offline and target_instance):
+            raise ConnectionError(f"{route}_offline", f"No live Houdini Bridge is registered for this {route}.")
+        instance = auth.session_key(session) if session is not None else target_instance
         if self._pinned_instance is not None and self._pinned_instance != instance:
             raise ConnectionError("instance_locked", "This MCP connection is pinned to a different Houdini instance.")
         if target_instance is not None and target_instance != instance:
             raise ConnectionError(f"{route}_changed", "The route now points to a different Houdini. Confirm the intended HIP with houdini_context.")
-        return instance
+        return value, instance, session
 
     def _matches_route(self, session):
         return (auth.session_key(session) == self.bound_instance
                 and (self.control_code is None or session.get("control_code") == self.control_code)
                 and (self.port is None or session["port"] == self.port))
 
-    def _resolve(self):
+    def _resolve(self, *, refresh=False):
         pinned = getattr(self._local, "session", None)
         if pinned is not None:
             return pinned
+        session = None if refresh else self.connected_session()
         if self._loader is not None:
             session = self._loader(self.session_path)
             if session is None:
                 raise ConnectionError("offline", "No active Blib Houdini Bridge session was found. Start the Bridge shelf tool.")
-        else:
+        elif session is None:
             candidates = auth.discover_sessions(self.session_path)
             live = [s for s in candidates if s["availability"] == "available"
                     and (self.port is None or s["port"] == self.port)]
@@ -190,7 +205,9 @@ class Connection:
                                          headers=self._headers(session))
         # Only the liveness GET is retried here; no scene command has been sent.
         for attempt, budget in enumerate((0.8, 1.5)):
-            response = self._http(request, timeout=budget)
+            response = self._exchange(session, "GET", "/health", None, budget)
+            if response is None:
+                response = self._http(request, timeout=budget)
             if response.get("ok") or (response.get("error") or {}).get("code") not in {"unreachable", "timeout_unknown"}:
                 break
             if attempt == 0:
@@ -220,14 +237,31 @@ class Connection:
         return self._legacy_send(session, request)
 
     def _legacy_send(self, session, request):
-        headers = dict(self._headers(session), **{"Content-Type": "application/json"})
-        http_request = urllib.request.Request("http://%s:%s/rpc" % (session["host"], session["port"]),
-                                              data=json.dumps(request).encode("utf-8"), headers=headers)
         command = request["command"]
         timeout = 0.8 if command == "python_job_status" else 5.0
         if command in {"geometry_summary", "viewport_screenshot", "network_screenshot", "pane_screenshot", "capture_multiple_panes"}:
             timeout = 30.0
+        response = self._exchange(session, "POST", "/rpc", request, timeout)
+        if response is not None:
+            return response
+        headers = dict(self._headers(session), **{"Content-Type": "application/json"})
+        http_request = urllib.request.Request("http://%s:%s/rpc" % (session["host"], session["port"]),
+                                              data=json.dumps(request).encode("utf-8"), headers=headers)
         return self._http(http_request, timeout)
+
+    def _exchange(self, session, method, path, body, timeout):
+        cached = self._health_cache.get((auth.session_key(session), session.get("generation")))
+        if (not self._use_stream or not cached or not session.get("generation")
+                or stream.CAPABILITY not in cached[1].get("result", {}).get("capabilities", [])):
+            return None
+        try:
+            return self._streams.exchange(session, self._headers(session), method, path, body, timeout,
+                                          control=self.request_control)
+        except (OSError, EOFError, ValueError, RecursionError) as exc:
+            self.close()
+            if isinstance(exc, TimeoutError):
+                return failure("timeout_unknown", "The reply timed out. Check the original job before any new write.")
+            return failure("unreachable", "The Bridge stream was interrupted. Check the original job before any new write.")
 
     @staticmethod
     def _http(request, timeout):
@@ -343,6 +377,14 @@ class Connection:
         data = None
         if body is not None:
             body = dict(body, token=session["token"])
+        timeout = 2.5 + (body or {}).get("wait_ms", 0) / 1000
+        response = self._exchange(session, method, path, body, timeout)
+        if response is not None:
+            return response
+        if body is not None:
+            if path == "/tasks":
+                body["wait_ms"] = min(body["wait_ms"], 200)
+                body.pop("inline_read", None)
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request("http://%s:%s%s" % (session["host"], session["port"], path),
@@ -354,7 +396,7 @@ class Connection:
         return bool(cached and "durable_tasks_v1" in cached[1].get("result", {}).get("capabilities", []))
 
     def submit_task(self, command, payload, job_id=None, queue_timeout_ms=15000, wait_ms=1000,
-                    session=None, preflight=True):
+                    session=None, preflight=True, inline_read=False):
         from . import tasks
         job_id = tasks.normalize_id(job_id or protocol.new_request_id())
         if type(wait_ms) is not int or not 0 <= wait_ms <= 30000:
@@ -374,7 +416,9 @@ class Connection:
             request = protocol.make_request(command, payload, token=session["token"])
             request.update(job_id=job_id, session_id=session["session_id"], generation=session["generation"],
                            operation_id=getattr(self._local, "operation_id", job_id),
-                           queue_timeout_ms=queue_timeout_ms, wait_ms=min(wait_ms, 200))
+                           queue_timeout_ms=queue_timeout_ms, wait_ms=wait_ms)
+            if inline_read:
+                request["inline_read"] = True
             control = getattr(self._local, "control", None)
             if control is not None:
                 control.add_job(self, session, job_id)
@@ -382,6 +426,7 @@ class Connection:
                     return self.cancel_task(job_id, session=session)
                 if control.stop_waiting.is_set():
                     return failure("request_closed", "Client closed before task submission.", execution_started=False, job_id=job_id)
+            deadline = time.monotonic() + wait_ms / 1000
             response = self._task_request(session, "POST", "/tasks", request)
             if not response.get("ok"):
                 if (response.get("error") or {}).get("code") in {"timeout_unknown", "unreachable", "invalid_response"}:
@@ -391,7 +436,6 @@ class Connection:
                 return response
             self._last_generation = session.get("generation")
             record = response["result"]
-            deadline = time.monotonic() + wait_ms / 1000
             interval = 0.03
             while record["status"] not in tasks.TERMINAL and time.monotonic() < deadline:
                 if control is not None and control.stop_waiting.is_set():
@@ -457,7 +501,7 @@ class Connection:
 
     def snapshot(self):
         try:
-            session = self._resolve()
+            session = self._resolve(refresh=True)
             health = self._probe(session, force=True) if not self._custom else {"ok": True, "result": {}}
             code = (health.get("error") or {}).get("code")
             if health.get("ok"):

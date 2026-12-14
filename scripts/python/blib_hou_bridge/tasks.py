@@ -44,7 +44,10 @@ class TaskStore:
         self.path = Path(path) if path else database_path(session_id)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._cache = OrderedDict()
+        self._staged = {}
         self._cache_lock = threading.RLock()
+        self._db_lock = threading.Lock()
+        self._connection = None
         with self.db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
@@ -62,18 +65,43 @@ class TaskStore:
                      "process_start": auth.process_probe(os.getpid())[1]}
             db.execute("INSERT OR REPLACE INTO metadata VALUES ('owner', ?)", (json.dumps(owner),))
 
-    @contextlib.contextmanager
-    def db(self):
-        db = sqlite3.connect(str(self.path), timeout=2.0)
+    def _connect(self):
+        db = sqlite3.connect(str(self.path), timeout=2.0, check_same_thread=False)
         try:
             db.execute("PRAGMA synchronous=FULL")
-            with db:
-                yield db
-        finally:
+            return db
+        except Exception:
             db.close()
+            raise
+
+    def open(self):
+        # Keep WAL open across receipts. Only one thread may use this handle at a time.
+        with self._db_lock:
+            if self._connection is None:
+                self._connection = self._connect()
+
+    def close(self):
+        with self._db_lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+
+    @contextlib.contextmanager
+    def db(self):
+        with self._db_lock:
+            # Setup and late receipts during host shutdown use short-lived handles.
+            db = self._connection or self._connect()
+            try:
+                with db:
+                    yield db
+            finally:
+                if self._connection is None:
+                    db.close()
 
     def get(self, job_id):
         with self._cache_lock:
+            if job_id in self._staged:
+                return deepcopy(self._staged[job_id])
             if job_id in self._cache:
                 self._cache.move_to_end(job_id)
                 return deepcopy(self._cache[job_id])
@@ -92,17 +120,43 @@ class TaskStore:
             while len(self._cache) > 256:
                 self._cache.popitem(last=False)
 
+    def stage_read(self, record):
+        """Coalesce unacknowledged, synchronous inspections into one result commit."""
+        with self._cache_lock:
+            self._staged[record["job_id"]] = deepcopy(record)
+
+    def discard_stage(self, job_id):
+        with self._cache_lock:
+            self._staged.pop(job_id, None)
+
+    def mark_running(self, record):
+        with self._cache_lock:
+            if record["job_id"] in self._staged:
+                self.stage_read(record)
+                return
+        self.put(record)
+
+    def publish(self, job_id=None):
+        # Called with the manager lock before handing any pending ID to a client.
+        with self._cache_lock:
+            records = list(self._staged.values()) if job_id is None else [self._staged.get(job_id)]
+        for record in records:
+            if record is not None:
+                self.put(record)
+
     def put(self, record):
         encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?,?,?)",
                        (record["job_id"], record.get("request_sha256"), record["status"],
                         record["submitted_at"], encoded, int(record.get("response") is not None)))
-        self.remember(record)
+        with self._cache_lock:
+            self.discard_stage(record["job_id"])
+            self.remember(record)
 
     def count(self):
         with self.db() as db:
-            return db.execute("SELECT count(*) FROM jobs").fetchone()[0]
+            return db.execute("SELECT count(*) FROM jobs").fetchone()[0] + len(self._staged)
 
     def list(self, limit=20, active_only=False):
         limit = max(1, min(int(limit), 100))
@@ -218,6 +272,7 @@ class TaskManager:
         self.max_pending = max_pending
         self.store = TaskStore(session_id, generation, path)
         self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
         self._queue = deque()
         self._payloads = {}
         self._running = None
@@ -243,7 +298,8 @@ class TaskManager:
                         "status": record["status"], "queue_ms": record.get("queue_ms"),
                         "execute_ms": record.get("execute_ms")})
 
-    def submit(self, command, payload, job_id, queue_timeout_ms=15000, guard=None, operation_id=None, request_payload=None):
+    def submit(self, command, payload, job_id, queue_timeout_ms=15000, guard=None, operation_id=None,
+               request_payload=None, *, inline_read=False):
         job_id = normalize_id(job_id)
         if type(queue_timeout_ms) is not int or not 1 <= queue_timeout_ms <= 120000:
             raise TaskError("bad_request", "queue_timeout_ms must be between 1 and 120000")
@@ -270,8 +326,11 @@ class TaskManager:
                       "operation_id": operation_id or job_id, "command": command, "request_sha256": digest,
                       "status": "queued", "submitted_at": now, "queue_deadline_at": now + queue_timeout_ms / 1000,
                       "execution_started": False, "cancel_requested": False, "response": None}
-            # Admission is durable before a task can become visible to the consumer.
-            self.store.put(record)
+            if (inline_read and command == "inspect_batch" and not payload.get("cook")
+                    and payload.get("kind", "node") in {"node", "summary", "parms", "schema"}):
+                self.store.stage_read(record)
+            else:
+                self.store.put(record)
             self._payloads[job_id] = (json.loads(json.dumps(payload)), guard, time.monotonic() + queue_timeout_ms / 1000)
             self._queue.append(job_id)
             self._event("task_accepted", record)
@@ -287,16 +346,19 @@ class TaskManager:
         result["next_step"] = ("inspect_result_and_effects" if record["status"] in TERMINAL else "query_same_job_id")
         return result
 
-    def get(self, job_id):
+    def get(self, job_id, *, publish=True):
         job_id = normalize_id(job_id)
         with self._lock:
             self._expire_locked()
+            if publish:
+                self.store.publish(job_id)
             record = self._volatile.get(job_id) or self.store.get(job_id)
             return self._view(record) if record else {"job_id": job_id, "session_id": self.session_id, "status": "not_found"}
 
     def list(self, limit=20, active_only=False):
         with self._lock:
             self._expire_locked()
+            self.store.publish()
             records = []
             for record in self.store.list(limit, active_only):
                 view = self._view(record)
@@ -325,6 +387,7 @@ class TaskManager:
                     self._payloads.pop(job_id, None)
                     self._queue = deque(item for item in self._queue if item != job_id)
             self.store.put(record)
+            self._changed.notify_all()
             self._event("task_cancel_requested", record)
             return self._view(record)
 
@@ -340,6 +403,7 @@ class TaskManager:
                 self.store.put(record)
                 self._payloads.pop(job_id, None)
                 self._queue.remove(job_id)
+                self._changed.notify_all()
                 self._event("task_expired", record)
 
     def drain_one(self):
@@ -357,7 +421,7 @@ class TaskManager:
             record.update(status="running", started_at=time.time(),
                           queue_ms=round((time.time() - record["submitted_at"]) * 1000, 3))
             try:
-                self.store.put(record)
+                self.store.mark_running(record)
             except (sqlite3.Error, OSError):
                 self._running = None
                 self.storage_error = True
@@ -409,11 +473,13 @@ class TaskManager:
                     self._event("task_finished", latest)
                 except (sqlite3.Error, OSError, TypeError, ValueError):
                     latest["durability"] = "memory_only"
+                    self.store.discard_stage(job_id)
                     self._volatile[job_id] = latest
                     self.storage_error = True
                 finally:
                     self._running = None
                     self._payloads.pop(job_id, None)
+                    self._changed.notify_all()
                     self._wake.set()
                 if not self.storage_error:
                     try:
@@ -423,14 +489,22 @@ class TaskManager:
         return True
 
     def wait(self, job_id, wait_ms=0):
-        deadline = time.monotonic() + max(0, min(wait_ms, 3000)) / 1000
-        while True:
-            record = self.get(job_id)
-            if record["status"] in TERMINAL or self._closed.is_set() or time.monotonic() >= deadline:
-                return record
-            time.sleep(0.02)
+        deadline = time.monotonic() + max(0, min(wait_ms, 30000)) / 1000
+        with self._changed:
+            while True:
+                record = self.get(job_id, publish=False)
+                remaining = deadline - time.monotonic()
+                if record["status"] in TERMINAL or self._closed.is_set() or remaining <= 0:
+                    self.store.publish(record["job_id"])
+                    return record
+                pending = self._payloads.get(record["job_id"])
+                if pending and record["status"] == "queued":
+                    remaining = min(remaining, pending[2] - time.monotonic())
+                self._changed.wait(remaining)
 
     def start(self, background_consumer=False):
+        self.store.open()
+
         def expire_loop():
             while not self._closed.wait(0.1):
                 try:
@@ -468,6 +542,7 @@ class TaskManager:
                 if not host_exiting:
                     raise
             self._closed.set()
+            self._changed.notify_all()
             self._wake.set()
         for worker in (self._worker, self._expiry_worker):
             if worker and worker is not threading.current_thread():
@@ -476,6 +551,8 @@ class TaskManager:
             self.store.checkpoint()
         except (sqlite3.Error, OSError):
             self.storage_error = True
+        finally:
+            self.store.close()
 
 def task_response(record):
     """Expose a pending receipt or a terminal result without claiming no effects."""

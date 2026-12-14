@@ -74,6 +74,47 @@ class TaskLifecycleTests(unittest.TestCase):
         self.assertEqual(manager.get(first["job_id"])["queue_position"], 1)
         self.assertEqual(manager.get(second["job_id"])["queue_position"], 2)
 
+    def test_wait_is_notified_on_completion_and_queued_cancel(self):
+        from concurrent.futures import ThreadPoolExecutor
+        manager = self.manager()
+        for status in ("succeeded", "cancelled"):
+            job_id = self.submit(manager)["job_id"]
+            waiting = threading.Event()
+            wait = manager._changed.wait
+
+            def on_wait(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            with ThreadPoolExecutor(max_workers=1) as pool, patch.object(manager._changed, "wait", on_wait):
+                future = pool.submit(manager.wait, job_id, 3000)
+                self.assertTrue(waiting.wait(1))
+                if status == "succeeded":
+                    manager.drain_one()
+                else:
+                    manager.cancel(job_id)
+                self.assertEqual(future.result(timeout=1)["status"], status)
+
+    def test_wait_observes_queue_expiry_even_without_a_consumer(self):
+        manager = self.manager()
+        job_id = self.submit(manager, queue_timeout_ms=50)["job_id"]
+        self.assertEqual(manager.wait(job_id, 1000)["status"], "expired")
+        self.assertFalse(manager.drain_one())
+
+    def test_live_journal_reuses_connection_and_commits_before_shutdown(self):
+        manager = self.manager()
+        manager.start()
+        with patch.object(tasks.sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            with manager.store.db() as db:
+                self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)
+            job = self.submit(manager)
+            manager.drain_one()
+            connect.assert_not_called()
+        self.assertEqual(tasks.local_status(manager.session_id, job["job_id"])["status"], "succeeded")
+        manager.stop()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+
     def test_expired_queued_task_never_executes(self):
         manager = self.manager()
         record = self.submit(manager, queue_timeout_ms=1)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import uuid
 from copy import deepcopy
+from functools import lru_cache
 
 from blib_hou_bridge import protocol, recipes
 from blib_hou_bridge.targets import TargetError, _resolve_edit_step, _resolve_path, _selected_path
@@ -87,6 +88,12 @@ def tool_definitions():
     return definitions
 
 
+@lru_cache(maxsize=1)
+def _argument_names():
+    # Validate hot calls without rebuilding the manifest and all tool schemas.
+    return {tool["name"]: frozenset(tool["inputSchema"]["properties"]) for tool in tool_definitions()}
+
+
 def call(adapter, name, arguments):
     from .server import _bridge_error, _tool_result
     try:
@@ -94,8 +101,7 @@ def call(adapter, name, arguments):
             raise ValueError("Arguments must be an object.")
         if name == "houdini_context":
             return _context(adapter, arguments)
-        definition = next(t for t in tool_definitions() if t["name"] == name)
-        unknown = set(arguments) - set(definition["inputSchema"]["properties"])
+        unknown = set(arguments) - _argument_names()[name]
         if unknown:
             raise ValueError("Unknown arguments: %s" % ", ".join(sorted(unknown)))
         if name == "houdini_edit":
@@ -373,7 +379,8 @@ def _inspect(adapter, arguments):
         return _inspect_legacy(adapter, arguments)
     from .server import _tool_result
     payload, job_id, wait_ms, queue_ms = _controls(arguments)
-    response = adapter._task_call("inspect_batch", payload, job_id, wait_ms, queue_ms)
+    response = adapter._task_call("inspect_batch", payload, job_id, wait_ms, queue_ms,
+                                  inline_read=wait_ms > 0 and "job_id" not in arguments)
     return _tool_result(response, is_error=not response.get("ok"))
 
 

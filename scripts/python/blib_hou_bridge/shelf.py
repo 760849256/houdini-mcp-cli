@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import importlib
 
-from . import auth, codex_setup, commands, history, inspector, protocol, server, state
+from . import auth, codex_setup, commands, history, inspector, protocol, server, state, stream, tasks
+
+
+def _reload_service():
+    # Reload the scheduler and wire format with the handler after a shelf upgrade.
+    importlib.reload(protocol)
+    importlib.reload(auth)
+    importlib.reload(history)
+    importlib.reload(codex_setup)
+    importlib.reload(state)
+    importlib.reload(commands)
+    importlib.reload(stream)
+    importlib.reload(tasks)
+    importlib.reload(server)
 
 
 def toggle_server() -> dict:
     running = server.status().get("running")
     if not running:
-        importlib.reload(protocol)
-        importlib.reload(auth)
-        importlib.reload(history)
-        importlib.reload(codex_setup)
-        importlib.reload(state)
-        importlib.reload(commands)
-        importlib.reload(server)
+        _reload_service()
 
     try:
         import hou  # type: ignore
@@ -66,13 +73,7 @@ def show_inspector():
     setup = None
     start_error = None
     if not server.status().get("running"):
-        importlib.reload(protocol)
-        importlib.reload(auth)
-        importlib.reload(history)
-        importlib.reload(codex_setup)
-        importlib.reload(state)
-        importlib.reload(commands)
-        importlib.reload(server)
+        _reload_service()
         try:
             server.start_server()
         except (OSError, RuntimeError, ValueError) as exc:
@@ -141,12 +142,7 @@ def _running_server_action(hou, status: dict) -> dict:
             server.stop_server()
         except Exception as exc:
             return {"running": True, "message": str(exc)}
-        importlib.reload(protocol)
-        importlib.reload(auth)
-        importlib.reload(history)
-        importlib.reload(state)
-        importlib.reload(commands)
-        importlib.reload(server)
+        _reload_service()
         result = server.start_server(read_only=read_only)
         return {
             "running": True,

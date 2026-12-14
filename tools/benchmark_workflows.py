@@ -1,4 +1,4 @@
-"""Compare immutable Bridge roots over stdio/HTTP/real GUI Houdini."""
+"""Compare immutable Bridge roots over stdio and loopback in a real Houdini GUI."""
 from __future__ import annotations
 import argparse, json, statistics, time
 from pathlib import Path
@@ -12,7 +12,8 @@ def stats(values):
 
 def workload(samples,sizes,output):
     def exercise(client,root,info,environment,command):
-        result={"samples_per_scenario":samples,"sizes":[],"scope":"model latency excluded; same operations on each revision"}
+        result={"samples_per_scenario":samples,"sizes":[],"scope":"model latency excluded; same operations on each revision",
+                "version":info["version"],"houdini":info["houdini"]}
         def save():
             output.write_text(json.dumps(result,indent=2),encoding="utf-8")
         def tool(name,args,timeout=60):
@@ -85,6 +86,8 @@ print(json.dumps({'native_20_parm_read_p50_ms':statistics.median(read),'native_2
 """.replace("PATHS",repr(paths)),"wait_ms":10000})
             row["native_reference"]=native.get("result",{}).get("stdout")
             result["sizes"].append(row);save()
+        health = Connection(instance=info["session_id"]).snapshot()["health"]["result"]
+        result["transport"] = health.get("transport", {"stream_requests": 0})
         result["ok"]=True;save()
         return {"benchmark_file":str(output),"ok":True}
     return exercise

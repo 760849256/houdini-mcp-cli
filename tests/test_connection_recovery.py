@@ -277,6 +277,29 @@ class ConnectionRecoveryTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "instance_required")
 
+    def test_doctor_uses_selected_instance_and_rejects_ambiguous_or_retired_targets(self):
+        import blib_hou
+        import contextlib
+        import io
+
+        def doctor(*options):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = blib_hou.main([*options, "doctor"])
+            self.assertNotIn(first.token, output.getvalue())
+            return code, json.loads(output.getvalue())
+
+        first, second = self.service(), self.service()
+        self.assertEqual(doctor()[1]["error"]["code"], "instance_required")
+        code, report = doctor("--instance", first.session_id)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["session"]["session_id"], first.session_id)
+        self.assertEqual(report["session"]["port"], first.port)
+        self.assertEqual(Path(report["session_path"]), first.session_path)
+        self.assertEqual(doctor("--instance", second.session_id)[1]["session"]["port"], second.port)
+        first.stop()
+        self.assertEqual(doctor("--instance", first.session_id)[1]["error"]["code"], "instance_offline")
+
     def test_client_failure_diagnostics_record_outcome_and_trace(self):
         service = self.service()
         service._probe_mode = "observed"
@@ -395,6 +418,37 @@ class ConnectionRecoveryTests(unittest.TestCase):
         self.assertNotEqual(replacement.session_id, first.session_id)
         stale = adapter.call_tool("houdini_execute", write)
         self.assertEqual(stale["structuredContent"]["error"]["code"], "port_changed")
+
+    def test_routed_status_recovers_only_the_original_journal_while_offline(self):
+        first, second = self.service(), self.service()
+        adapter = BridgeMCPAdapter(tool_profile="daily")
+        job = str(uuid.uuid4())
+        with patch.object(commands, "execute_in_houdini", return_value={"selection": []}):
+            with patch.object(auth, "discover_sessions", wraps=auth.discover_sessions) as discover:
+                result = adapter.call_tool("houdini_context", {"port": first.port})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(discover.call_count, 1)
+            first.submit_task("selected", {}, job)
+            self.assertEqual(first.tasks.wait(job, 2000)["status"], "succeeded")
+        first.stop()
+        args = {"target_instance": first.session_id, "job_id": job, "port": first.port}
+        with patch.object(Connection, "_http", side_effect=AssertionError("unexpected live request")):
+            for route in ({"port": first.port}, {"control_code": first.control_code}):
+                reply = adapter.call_tool("houdini_job", dict(route, job_id=job, target_instance=first.session_id))
+                self.assertFalse(reply["isError"], reply)
+                record = reply["structuredContent"]["result"]
+                self.assertEqual((record["source"], record["status"]), ("local_journal", "succeeded"))
+                self.assertEqual(record["session_id"], first.session_id)
+            for action in ("cancel", "list", "preview"):
+                denied = adapter.call_tool("houdini_job", dict(args, action=action))
+                self.assertEqual(denied["structuredContent"]["error"]["code"], "port_offline")
+            mismatch = adapter.call_tool("houdini_job", dict(args, session_id=second.session_id))
+            self.assertEqual(mismatch["structuredContent"]["error"]["code"], "instance_mismatch")
+            locked = BridgeMCPAdapter(instance=second.session_id).call_tool("houdini_job", args)
+            self.assertEqual(locked["structuredContent"]["error"]["code"], "instance_locked")
+        self.service(port=first.port)
+        reused = adapter.call_tool("houdini_job", args)
+        self.assertEqual(reused["structuredContent"]["error"]["code"], "port_changed")
 
     def test_explicit_port_edit_preserves_old_listener_on_conflict_and_keeps_read_only(self):
         occupied = self.service()

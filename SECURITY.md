@@ -6,9 +6,15 @@ not be exposed to a network.
 ## Supported Surface
 
 - The bridge HTTP server binds only to `127.0.0.1`.
-- The active session is written to `%TEMP%\blib_hou_bridge\session.json`.
+- The Windows runtime defaults to `%TEMP%\blib_hou_bridge`. Each process
+  registers a descriptor in `instances/`. The legacy `session.json` pointer
+  remains available. Keep both private, including when overriding
+  `BLIB_HOU_RUNTIME_DIR`. Share the connection prompt from the panel only.
 - RPC requests require the session token in both the JSON request and the
-  `X-Blib-Bridge-Token` header.
+  `X-Blib-Bridge-Token` header. Persistent connections authenticate this
+  header, the task protocol, session ID and service generation at upgrade
+  on the same loopback port. Every POST frame still requires the body token.
+  Service shutdown closes the upgraded sockets.
 - MCP config generation never prints the bridge token.
 - Edit commands require Houdini-side edit mode.
 - High-risk graph edits are routed through review, validation, run, and

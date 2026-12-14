@@ -20,7 +20,7 @@ def compact(response):
     result = response.get("result") or {}
     summary = {k: response[k] for k in ("ok", "pending", "error") if k in response}
     if isinstance(result, dict):
-        keys = ("status", "job_id", "session_id", "control_code", "hip_name", "generation", "verified", "ran", "step_count",
+        keys = ("status", "mode", "job_id", "session_id", "control_code", "hip_name", "generation", "verified", "ran", "step_count",
                 "failed_step", "summary", "context_token", "current_network", "selection",
                 "resolved_targets", "target_ids", "context_cache", "execution_started", "next_step", "image_status",
                 "data", "data_error", "changed_paths", "applied_steps", "truncated", "preview_of")

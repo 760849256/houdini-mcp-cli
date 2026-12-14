@@ -1692,7 +1692,7 @@ class BlibHouBridgeTests(unittest.TestCase):
             hou_module=FakeHou(),
         )
         self.assertTrue(os.path.exists(result["path"]))
-        self.assertIn(os.path.join("blib_hou_bridge", "screenshots"), result["path"])
+        self.assertEqual(Path(result["path"]).resolve().parent, auth.runtime_dir().resolve() / "screenshots")
         self.assertEqual(result["width"], 640)
         self.assertEqual(result["height"], 480)
 
@@ -1720,7 +1720,7 @@ class BlibHouBridgeTests(unittest.TestCase):
             hou_module=fake_hou,
         )
         self.assertTrue(os.path.exists(pane_result["path"]))
-        self.assertIn(os.path.join("blib_hou_bridge", "screenshots"), pane_result["path"])
+        self.assertEqual(Path(pane_result["path"]).resolve().parent, auth.runtime_dir().resolve() / "screenshots")
         self.assertEqual(pane_result["pane_type"], "NetworkEditor")
         self.assertEqual(fake_hou.ui.network_editor._home_all, True)
 

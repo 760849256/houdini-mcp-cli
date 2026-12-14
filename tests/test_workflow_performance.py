@@ -41,6 +41,57 @@ class WorkflowPerformanceTests(unittest.TestCase):
         self.assertTrue(reply["ok"],reply)
         self.assertEqual(reply["result"]["context_token"],commands._context_token(self.hou))
         self.assertNotIn("context_cache",reply["result"])
+
+    def test_permissions_are_live_even_on_cached_or_projected_context(self):
+        state = transport.state
+        adapter = self.adapter(response_profile="compact")
+        snapshot = commands.context(self.hou)
+        self.assertTrue(snapshot["edit_enabled"] and snapshot["python_enabled"])
+        self.bridge._context_snapshot = (snapshot, time.monotonic(), time.time(), state.scene_epoch())
+        state.set_read_only(True)
+        reply = adapter.call_tool("houdini_context", {})
+        body = reply["structuredContent"]["result"]
+        self.assertIn("context_cache", body)
+        for result in (body, json.loads(reply["content"][0]["text"])["result"]):
+            self.assertEqual(result["mode"], "read")
+            self.assertFalse(result["edit_enabled"] or result["python_enabled"])
+        state.set_read_only(False)
+        state.set_python_enabled(False)
+        projected = self.bridge.cached_context({"fields": ["mode", "python_enabled"]})
+        self.assertEqual(projected["mode"], "edit")
+        self.assertFalse(projected["python_enabled"])
+        self.assertNotIn("edit_enabled", projected)
+        self.assertTrue(snapshot["python_enabled"])
+
+    def test_stop_and_restart_invalidates_same_filename_token_and_preview(self):
+        from blib_hou_bridge import workflows
+        callbacks = []
+        hip = self.hou.hipFile
+        hip.addEventCallback = callbacks.append
+        hip.removeEventCallback = callbacks.remove
+        hip.eventCallbacks = lambda: tuple(callbacks)
+        old = commands.context(self.hou)["context_token"]
+        self.assertEqual(len(callbacks), 1)
+        steps = [{"command": "set_comment", "payload": {"node": self.hou.out.path(), "comment": "first"}}]
+        with patch.object(workflows, "look", side_effect=RuntimeError("preview unavailable")):
+            edit = self.adapter().call_tool("houdini_edit", {
+                "steps": steps, "preview": {"mode": "network", "path": "/obj/geo1"}})
+        self.assertFalse(edit["isError"], edit)
+        job = edit["structuredContent"]["task"]["job_id"]
+        self.bridge.stop()
+        self.assertEqual(callbacks, [])
+        # A same-path reload during this gap generates no observable callback.
+        self.bridge = transport.server.BridgeServer()
+        self.bridge.start()
+        self.assertNotEqual(old, commands.context(self.hou)["context_token"])
+        adapter = self.adapter()
+        stale = adapter.call_tool("houdini_edit", {"context_token": old, "steps": steps})
+        self.assertEqual(stale["structuredContent"]["error"]["code"], "context_changed")
+        retry = adapter.call_tool("houdini_job", {"action": "preview", "job_id": job})
+        self.assertEqual(retry["structuredContent"]["error"]["code"], "scene_changed")
+        saved = adapter.call_tool("houdini_job", {"job_id": job})
+        self.assertEqual(saved["structuredContent"]["result"]["status"], "succeeded")
+
     def test_repeated_setters_preserve_all_effects_and_verify_intermediate_reads(self):
         args={"details":True,"steps":[{"command":"set_parm","payload":{
             "node":self.hou.out.path(),"parm":"tx","value":i}} for i in range(20)]}

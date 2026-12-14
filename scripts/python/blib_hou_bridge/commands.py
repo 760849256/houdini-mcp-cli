@@ -198,15 +198,13 @@ def execute(command: str, payload: dict[str, Any] | None = None, hou_module: Any
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "mode": "edit" if state.edit_enabled() else "read",
+        **state.access_status(),
         "host": "127.0.0.1",
         "hostname": socket.gethostname(),
         "pid": os.getpid(),
         "time": time.time(),
         "version": protocol.BRIDGE_VERSION,
         "commands": sorted(protocol.READ_COMMANDS | protocol.EDIT_COMMANDS),
-        "edit_enabled": state.edit_enabled(),
-        "python_enabled": state.python_enabled(),
     }
 
 
@@ -224,6 +222,7 @@ def context(hou: Any) -> dict[str, Any]:
     hip_path = _safe_call(lambda: hou.hipFile.path(), default="")
     hip_name = _safe_call(lambda: hou.hipFile.name(), default="")
     return {
+        **state.access_status(),
         "hip_path": hip_path,
         "hip_name": hip_name,
         "current_network": current_network,
@@ -1390,8 +1389,7 @@ def edit_mode(payload: dict[str, Any]) -> dict[str, Any]:
         state.set_read_only(True)
     elif payload.get("enabled") is True and not state.edit_enabled():
         raise execution.TaskRejected("read_only", "Switch out of read-only mode in the Houdini Bridge panel.")
-    editable, python, _ = state.access_snapshot()
-    return {"edit_enabled": editable, "python_enabled": python, "mode": "edit" if editable else "read"}
+    return state.access_status()
 
 
 def validate_plan(hou: Any, payload: dict[str, Any]) -> dict[str, Any]:

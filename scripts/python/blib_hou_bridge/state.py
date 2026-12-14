@@ -16,6 +16,11 @@ def access_snapshot() -> tuple[bool, bool, str]:
     return _access
 
 
+def access_status() -> dict[str, bool | str]:
+    editable, python, _ = access_snapshot()
+    return {"edit_enabled": editable, "python_enabled": python, "mode": "edit" if editable else "read"}
+
+
 def permission_epoch():
     return _access[2]
 
@@ -40,7 +45,8 @@ def ensure_scene_events(hou):
     registration = _scene_event_registration
     if registration and registration[0] is hip and (callbacks is None or registration[1] in callbacks()):
         return
-    release_scene_events()
+    if registration is not None:
+        release_scene_events()
     enumeration = getattr(hou, "hipFileEventType", None)
     _scene_event_types = tuple(getattr(enumeration, name) for name in (
         "BeforeLoad", "AfterLoad", "BeforeClear", "AfterClear", "BeforeMerge", "AfterMerge")
@@ -52,7 +58,9 @@ def ensure_scene_events(hou):
 
 
 def release_scene_events():
-    global _scene_event_registration
+    global _scene_event_registration, _scene_epoch
+    # A load/clear while detached is invisible, even if the HIP path is unchanged.
+    _scene_epoch = uuid.uuid4().hex
     if _scene_event_registration is None:
         return
     hip, callback = _scene_event_registration

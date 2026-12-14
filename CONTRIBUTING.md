@@ -15,14 +15,16 @@ python -m pip install -e .
 Run the unit test gate:
 
 ```powershell
-python -m unittest tests.test_blib_hou_bridge tests.test_blib_hou_mcp
+python -B -m unittest discover -s tests
 ```
 
-Run the bridge-only release gate before opening a pull request:
+Check a fresh candidate before opening a pull request. Choose unused output
+paths outside the source tree. The [release guide](docs/BRIDGE_ONLY_RELEASE.md)
+also covers compatibility and isolated GUI checks.
 
 ```powershell
-python tools\clean_release_artifacts.py
-python tools\validate_bridge_release.py --public --strict
+python -B tools/build_bridge_candidate.py --output ../bridge-check.zip --extract-to ../bridge-check
+python -B ../bridge-check/tools/validate_bridge_release.py --public --strict
 ```
 
 ## Live Houdini Smoke
@@ -41,8 +43,10 @@ After a write smoke, confirm edit mode is back to read mode.
 
 ## Safety Rules
 
-- Do not add shell execution, arbitrary Python execution, package installation,
-  HIP save/load, or unrestricted file writes to the public RPC surface.
+- Keep custom Python behind the host's editable mode. Submitted Python runs
+  with Houdini process privileges. Keep direct shell, package installation,
+  HIP save/load and unrestricted file commands off the public RPC surface.
+- Preserve HTTP compatibility and never replay a write after a lost reply.
 - Keep high-risk graph edits behind review, validation, run, and verification.
 - Do not print, commit, or paste bridge session tokens.
 - Do not commit production HIP paths, client names, private file paths, or local
@@ -56,4 +60,4 @@ After a write smoke, confirm edit mode is back to read mode.
 - New commands have protocol metadata, tests, and safety documentation.
 - User-facing docs are updated when CLI, MCP, install, or release behavior
   changes.
-- Local artifacts have been cleaned with `tools\clean_release_artifacts.py`.
+- The release candidate excludes local caches, credentials and workflow artifacts.

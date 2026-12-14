@@ -1,7 +1,7 @@
 """Small stdio MCP adapter for the local Blib Houdini Bridge.
 
 This module intentionally does not import ``hou``. It reads the bridge session
-file, calls the existing BlibHouBridge HTTP RPC endpoint, and exposes a compact
+file, negotiates persistent TCP or legacy HTTP, and exposes a compact
 Model Context Protocol facade for external AI clients.
 """
 
@@ -33,7 +33,7 @@ from .responses import scoped_response
 MCP_PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = codex_setup.SERVER_NAME
 SERVER_VERSION = protocol.BRIDGE_VERSION
-ADAPTER_VERSION = "0.2.0"
+ADAPTER_VERSION = protocol.BRIDGE_VERSION
 ADAPTER_ABOUT_URI = "houdini://adapter/about"
 ADAPTER_INSTRUCTIONS = (
     "Blib Houdini Bridge connects to a local Houdini session. Start with houdini_context "
@@ -348,8 +348,16 @@ class BridgeMCPAdapter:
                 if target is not None or tool_name != "houdini_context":
                     raise ConnectionError("target_instance_required", "First call houdini_context with the same route and pass its session_id as target_instance.")
             base = self._default_connection
-            matcher = base.match_port if route == "port" else base.match_control_code
-            value, instance = matcher(value, target)
+            historical = tool_name == "houdini_job" and arguments.get("action", "status") == "status"
+            session = None
+            if route == "port" and type(value) is int and target:
+                with self._route_lock:
+                    previous = self._routed_connections.get((route, value, target))
+                session = previous.connected_session() if previous is not None else None
+            if session is None:
+                value, instance, session = base.resolve_route(route, value, target, allow_offline=historical)
+            else:
+                instance = target
             if "session_id" in arguments and arguments["session_id"] != instance:
                 raise ConnectionError("instance_mismatch", "The job belongs to a different Houdini instance.")
         except ConnectionError as exc:
@@ -364,7 +372,7 @@ class BridgeMCPAdapter:
                 self._routed_connections[key] = connection
         self._tool_route.connection = connection
         try:
-            with connection.request_scope(base.request_control):
+            with connection.request_scope(base.request_control), connection.operation(session=session):
                 return self._call_tool(tool_name, arguments)
         finally:
             del self._tool_route.connection
@@ -594,10 +602,10 @@ class BridgeMCPAdapter:
         return self._connection.call(command, payload)
 
     @scoped
-    def _task_call(self, command, payload, job_id=None, wait_ms=1000, queue_timeout_ms=15000):
+    def _task_call(self, command, payload, job_id=None, wait_ms=1000, queue_timeout_ms=15000, *, inline_read=False):
         from blib_hou_bridge.tasks import task_response
         receipt = self._connection.submit_task(command, payload, job_id=job_id, wait_ms=wait_ms,
-                                               queue_timeout_ms=queue_timeout_ms)
+                                               queue_timeout_ms=queue_timeout_ms, inline_read=inline_read)
         if not receipt.get("ok"):
             return receipt
         response = task_response(receipt["result"])
@@ -773,6 +781,9 @@ def run_stdio(adapter: BridgeMCPAdapter | None = None) -> int:
             control.detach()
         workers.shutdown(wait=True, cancel_futures=False)
         control_workers.shutdown(wait=True, cancel_futures=False)
+        adapter._default_connection.close()
+        for routed in adapter._routed_connections.values():
+            routed.close()
     return 0
 
 

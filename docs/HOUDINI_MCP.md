@@ -1,8 +1,16 @@
 # Blib Houdini MCP Adapter
 
-`blib_hou_mcp.py` exposes the local Blib Houdini Bridge as a stdio MCP server.
-It does not import `hou`; it reads the bridge session file and calls the
-existing `BlibHouBridge` RPC endpoint.
+`blib_hou_mcp.py` exposes Blib Houdini Bridge as a stdio MCP server.
+The adapter runs outside Houdini, selects a local instance from the registry
+and sends requests to the port shown in that window.
+
+[Start Bridge](#start-houdini-first) · [Choose a window](#multiple-houdini-instances) · [Configure MCP](#mcp-config) · [Recover a job](CONNECTION_RECOVERY.md#choose-the-next-action)
+
+Since 0.4 the adapter negotiates a persistent connection on that same port.
+The MCP interface remains stdio. The host advertises `socket_v1` in health,
+with `transport.active_streams` and `transport.stream_requests` for diagnostics.
+For an HTTP-only client, set `BLIB_HOU_TRANSPORT=http` in the MCP server
+environment and restart the adapter. See [task guarantees](TASKS.md).
 
 ## Everyday workflow
 
@@ -14,9 +22,10 @@ the full legacy tool collection. The underlying legacy calls remain compatible.
 Embedded Python callers retain the advanced constructor default; pass
 `BridgeMCPAdapter(tool_profile="daily")` for the six-tool list.
 
-- `houdini_context`: returns current network, selected nodes and a lightweight
-  `context_token` without evaluating geometry. Pass this token to edit when
-  operating on a previously inspected context.
+- `houdini_context` returns the current network, selection, `context_token` and
+  access flags (`mode`, `edit_enabled`, `python_enabled`) without evaluating geometry.
+  The host refreshes the flags even when serving a cached scene snapshot. Include
+  them explicitly when using `fields`. Pass the token to guard a subsequent edit.
 - `houdini_inspect`: default to a summary of selected nodes or current network
   children. Use `root`, `query` and `limit` to scope the summary. Set
   `parm_names` to read named values, `details: true` for full node details, or
@@ -50,9 +59,12 @@ Embedded Python callers retain the advanced constructor default; pass
   current desktop, rather than a global first matching pane. All-black or
   unreadable viewport previews are reported as unusable evidence, even when
   the screenshot API successfully wrote a PNG.
-- `houdini_job`: reads the status of an existing Python UUID without resubmitting
-  it. Cancellation is not offered because arbitrary Python cannot safely be
-  interrupted through this bridge.
+- `houdini_job` reads a task by UUID without resubmitting it. Queued tasks can
+  be cancelled. Running Python needs a cooperative `bridge_checkpoint()`.
+  If the original port is offline, `action="status"` can still read the local
+  journal with the original `port`, `target_instance` and `job_id`. A port that
+  now belongs to another instance is rejected. For historical lookup in that
+  case, omit the route and use the original `session_id` and `job_id`.
 
 Node fields in edit accept `@selected`, `@selected_parent`, `@network`, and
 suffixes such as `@selected_parent/OUT_PREVIEW`. An omitted `node` uses a single
@@ -63,6 +75,9 @@ path/target/camera and inspect targets accept the same aliases.
 
 Changes of scene, selection or current network invalidate the context token;
 scene load/clear invalidates it even if the HIP filename stays the same.
+Stopping the listener, including during a port change, invalidates old tokens
+and preview recapture requests. Read a new context after restarting. Saved
+task results remain queryable.
 Reload the Houdini-side Bridge before using guarded edits: an older server
 without tokens is rejected instead of silently losing the guard.
 
@@ -124,7 +139,10 @@ Pass this object to `houdini_execute`. A successful reply includes
 `structuredContent.result.data`. The same script can be reused with different
 arguments.
 
-### Verification of this iteration
+### Test coverage and historical viewport checks
+
+For 0.4 results, see [compatibility](COMPATIBILITY.md) and [GUI latency](V04_PERFORMANCE.md).
+The earlier viewport observations below concern visual acceptance.
 
 `tests/test_daily_workflow.py` covers tool profiles, implicit selection routing,
 ambiguous selections, stale contexts before and during execution, partial reads,
@@ -147,10 +165,9 @@ Reload itself. Mock restoration checks do not establish visual capture quality.
 
 ## Start Houdini First
 
-1. Open Houdini.
-2. Start the `Blib_hou_bridge` shelf tool.
-3. Bridge starts editable, including Python. Select **只读** in the panel for
-   an inspection and preview session.
+1. Open **Blib AI → Bridge** in the full toolset or **Blib Bridge → Bridge** in the standalone installation.
+2. Bridge starts editable, including Python. Select **只读** for inspection and previews only.
+3. Use **更多 → AI 接入** to configure the client. Reload it and check `houdini_context` before editing.
 
 ## Multiple Houdini instances
 
@@ -232,8 +249,8 @@ use `--print-codex-config` for Codex.
 If Codex does not list the server, run `codex mcp list` first. A missing
 `blib-houdini-bridge` entry means the MCP server is not registered in that
 computer's Codex config. If the entry is present but `houdini://adapter/status`
-reports `offline`, Codex found the MCP adapter and the next step is to start
-Houdini, open the `Blib Bridge` shelf, and click `Bridge`.
+reports `offline`, Codex found the MCP adapter. [Start Bridge](#start-houdini-first)
+in the intended Houdini window.
 
 ## Import Boundary
 
@@ -299,6 +316,10 @@ simulation, volume, render, file-path, cook-cost, or node-error concerns before
 planning edits. The bridge token is never printed.
 
 ## Exposed Tools
+
+The following catalog covers the advanced profile. Start the adapter with
+`--tool-profile advanced` to advertise it. The [daily profile](#everyday-workflow)
+keeps the six common tools.
 
 Read tools include context, selection, scene snapshots, node search, node error
 scans, node info, parameter schema reads, geometry summaries, network traces,
@@ -608,8 +629,9 @@ on failure. View changes and auto-framing are refused for camera-linked views;
 `view=current` can capture an existing camera view. Switching frames may trigger
 cooking, and visual evidence still requires inspection.
 
-The Blib Bridge shelf has one `Bridge` button. It opens the control panel and
-starts the service when needed. The panel groups connection, edit and Python
-controls and shows their current states; detailed diagnostics can be expanded.
-Python execution remains separately gated and enabling it asks for confirmation.
-The former individual shelf tools are removed; use the control panel instead.
+## Access controls
+
+The Bridge panel's **只读** switch disables scene writes and Python together.
+Turning it on invalidates queued writes. Running code can finish or exit at
+a cooperative checkpoint. Restore editable mode locally in Houdini and read
+fresh `houdini_context` flags before continuing. See [security guidance](../SECURITY.md).

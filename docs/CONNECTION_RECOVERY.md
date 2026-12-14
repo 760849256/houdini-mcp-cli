@@ -1,59 +1,83 @@
-# Connection reliability candidate: 0.3.0a1
+# Connection and task recovery
 
-This candidate implements the first development batch of the 2026-11-17 optimization plan. The complete roadmap is still in progress.
+## Check the target first
 
-## What changed
+1. Open **Blib AI → Bridge** in Blib Tools or **Blib Bridge → Bridge** in the standalone package. Use **更多 → 测试连接** to check the adapter and live host.
+2. Copy the prompt next to the port in the intended window. Call `houdini_context` with that numeric `port` and check the HIP, selection and access flags.
+3. For routed calls, keep the same `port` and pass the returned `session_id` as `target_instance`. A fixed MCP configuration can instead bind to one instance. See [multiple windows](HOUDINI_MCP.md#multiple-houdini-instances).
 
-- Every running Houdini process has an instance descriptor under the Bridge runtime directory's `instances/` folder. A compatibility `session.json` remains for older clients.
-- A descriptor includes the process creation identity, service generation, lease and cached HIP basename. Reused PIDs, exited processes, stopped services and expired leases are excluded from normal discovery.
-- One MCP operation pins its descriptor. An ordinary edit's internal calls cannot silently follow another process that updates the compatibility pointer.
-- The existing `houdini_context` tool accepts an optional `instance` ID. Ambiguous discovery returns candidates. An explicit selection binds subsequent operations without adding a seventh daily tool.
-- `GET /health` observes service liveness and a main-thread timer independently. It does not inspect the scene. A delayed timer reports `busy_or_unresponsive`, which is not proof of a crash.
-- Preflight liveness GETs have bounded retries. No scene write is automatically replayed. If the service restarts, a fresh read is required before further writes.
-- Request metadata has correlated operation/request IDs and separate discovery, transport, queue, execution and serialization timings where available.
-- Allow-listed JSONL diagnostics rotate locally. Credentials, Python source, payloads and free-form error messages are excluded from persistent diagnostic bundles.
-- The control panel has a diagnostic export button and distinguishes a busy main thread. User-selected client instance/profile arguments survive shelf registration.
-- Stop retires only its own generation and makes delayed RPC dispatches from that generation fail before starting. Full job lifecycle handling is the next batch.
+The registry uses one descriptor per process under `instances/` in the runtime
+directory. The default on Windows is `%TEMP%\blib_hou_bridge`. To override it,
+set the same `BLIB_HOU_RUNTIME_DIR` for the host and client. The compatibility
+file `session.json` can point to a different window. Prefer explicit instance
+selection. Keep session files private.
 
-## Use the new runtime
+## Choose the next action
 
-Restart Bridge in the intended Houdini and restart/reload the MCP process so both sides load this candidate. Existing running Python modules do not update merely because files on disk changed.
+| Symptom | What to do |
+| --- | --- |
+| No live instance or several candidates | Run `blib-hou instances`. Start Bridge in the intended window or select its instance ID. |
+| Port changed or service restarted | Copy the current prompt and read fresh context. Previous context tokens and preview recapture requests expire. |
+| `host_busy` or `busy_or_unresponsive` | Check for a modal dialog or a running cook. The listener can reply while the GUI heartbeat is delayed. Check the job before restarting. |
+| Pending write, timeout or lost reply | Query `houdini_job` with the original `job_id`. Do not submit the edit again with a new ID. |
+| Original port offline | Use `action="status"` with the original `port`, `target_instance` and `job_id` to look up the local receipt. |
+| Port now belongs to another process | Omit the route. Query with the original `session_id` and `job_id` for historical evidence. |
+| `partial` or `outcome_unknown` | Inspect affected nodes and recorded effects before deciding what remains to be done. |
+| Editing blocked | Check the current access flags. Restore editable mode only in the intended Houdini window. |
 
-For multiple Houdini instances, start Bridge in each intended instance and use the returned instance ID with `houdini_context(instance="...")`. If the bound process exits, another process is not chosen automatically. Select the new target explicitly.
+Queued tasks support cancellation and expiry. Running Python can cooperate via
+`bridge_checkpoint()`. Service restart cancels lost queued payloads and marks
+interrupted running jobs `outcome_unknown`. The host never replays them.
+See [receipt guarantees and synchronous read limits](TASKS.md#submit-and-query).
 
-Read-only command-line diagnostics:
+## Verify the 0.4 connection
 
-```text
+Restart Houdini and reload the MCP adapter after an upgrade. The initial health
+check advertises `socket_v1` on 0.4 hosts. With both ends on 0.4, repeated
+calls from the same adapter normally increase `health.result.transport.stream_requests`
+in the connection snapshot. This counter belongs to the host and includes probes.
+An idle stream can close and reopen on the next call.
+
+Mixed 0.3.0a3 and 0.4 peers use HTTP. To isolate a connection issue, set
+`BLIB_HOU_TRANSPORT=http` in the client environment and restart the adapter.
+Remove it and restart again to restore automatic negotiation. HTTP fallback is
+available before submission. An interrupted write is never resent automatically.
+
+## Read-only diagnostics
+
+```powershell
 blib-hou instances
-blib-hou connection
-blib-hou diagnostics
-blib-hou --instance INSTANCE_ID context
-
+blib-hou --instance INSTANCE_ID connection
+blib-hou --instance INSTANCE_ID doctor
+blib-hou --instance INSTANCE_ID diagnostics
 blib-hou-mcp --instances
-blib-hou-mcp --connection
-blib-hou-mcp --diagnostics
-blib-hou-mcp --instance INSTANCE_ID
+blib-hou-mcp --instance INSTANCE_ID --connection
+blib-hou-mcp --instance INSTANCE_ID --diagnostics
 ```
 
-Lightweight MCP resources are `houdini://instances`, `houdini://connection/current` and `houdini://diagnostics/current`. The older `houdini://adapter/status` and legacy `--status` retain full diagnostic behavior for compatibility and may inspect scene/workflow state.
-
-The default runtime directory is `%TEMP%/blib_hou_bridge`; `BLIB_HOU_RUNTIME_DIR` can select a private directory shared by the intended service and client. A manually specified legacy CLI `--session` path remains a compatibility escape hatch; use new registry discovery for creation-identity and lease validation.
+Replace `INSTANCE_ID` with the selected ID. `--session` selects a specific legacy
+descriptor. Lightweight MCP resources are `houdini://instances`,
+`houdini://connection/current` and `houdini://diagnostics/current`.
+The older `houdini://adapter/status` and `--status` may inspect scene or workflow state.
+The Bridge panel can export diagnostics. Persistent diagnostic logs omit
+credentials, Python source, payloads and free-form error messages.
 
 ## Evidence and limits
 
-The regression and isolated GUI acceptance reports are recorded with this development batch. The harness starts only its own Houdini processes, uses empty private preference directories and a private registry, verifies child PIDs, and modifies only the owned unsaved fixture scene.
+[Version 0.4 acceptance](COMPATIBILITY.md) covers restart, main-thread delays,
+task recovery and isolation across two Houdini processes. The [GUI measurements](V04_PERFORMANCE.md)
+exclude model time. Long production sessions and sleep/wake remain separate checks.
 
-Acceptance covers the actual stdio -> HTTP -> GUI main-thread path, a Python edit with structural readback, same-instance service restart, a six-second main-thread wait, and a second actual Houdini process. Timing excludes model latency and measures a small, otherwise empty fixture scene. It is not a production-scene benchmark or evidence of an eight-hour soak.
-
-The first Houdini 22 run encountered a liveness preflight timeout. That failure report was retained. Bounded preflight recovery was then added; subsequent runs passed. Longer observation is still required to establish recurrence rates.
-
-Remaining work includes durable jobs for ordinary edits, a bounded main-thread queue with deadlines and cancellation, responsive MCP message handling during waits, fewer edit/inspect round trips, broader screenshot checks, and sustained production-style validation. Ordinary RPCs can still return an unknown outcome if a submitted operation outlives its response timeout; inspect the scene or query an existing Python job before retrying.
+During the 0.3.0a1 rollout the first Houdini 22 liveness probe timed out.
+Bounded probe retries were added and subsequent checks passed. Only liveness
+probes are retried during preflight.
 
 ## Reproduce isolated acceptance
 
-```text
+```powershell
 python tools/acceptance_connection.py --houdini PATH_TO_HOUDINI_EXE --samples 100 --output REPORT_JSON
-python tools/acceptance_connection.py --hython PATH_TO_HYTHON_EXE --samples 100 --output REPORT_JSON
+python tools/acceptance_tasks.py --houdini PATH_TO_HOUDINI_EXE --samples 10 --output TASK_REPORT_JSON
+python tools/acceptance_connection.py --hython PATH_TO_HYTHON_EXE --samples 100 --output HYTHON_REPORT_JSON
 ```
 
 The GUI launch uses SideFX's documented [waitforui startup argument](https://www.sidefx.com/docs/houdini/ref/commandline.html). Do not pass an existing production session to this fixture harness.

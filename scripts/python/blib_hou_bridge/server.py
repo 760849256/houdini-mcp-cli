@@ -1,20 +1,21 @@
-"""Local-only HTTP service with instance identity and independent liveness."""
+"""Loopback HTTP and persistent TCP service with one host scheduler."""
 from __future__ import annotations
 
 import hmac
 import json
 import os
+import socket
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
-from . import auth, commands, execution, history, protocol, python_executor, state, tasks
+from . import auth, commands, execution, history, protocol, python_executor, state, stream, tasks
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 0
-MAX_BODY_BYTES = 1024 * 1024
+MAX_BODY_BYTES = stream.MAX_REQUEST
 _server: "BridgeServer | None" = None
 _preferred_port = globals().get("_preferred_port", DEFAULT_PORT)
 _control_code = globals().get("_control_code") or auth.generate_control_code()
@@ -84,6 +85,10 @@ class BridgeServer:
         self._started = time.time()
         self.tasks = None
         self._task_timer = None
+        self._dispatcher = None
+        self._streams = set()
+        self._stream_lock = threading.Lock()
+        self._stream_count = 0
         self._host_ui = False
         self._shutdown_watch = None
         self._blocked_reason = None
@@ -153,7 +158,8 @@ class BridgeServer:
         age_ms = (time.monotonic() - sampled) * 1000
         if age_ms > 1000 or epoch != state.scene_epoch():
             return None
-        result = dict(value, context_cache={"age_ms": round(age_ms, 3), "sampled_at": wall_time,
+        # Access can change independently of the cached scene on the GUI thread.
+        result = dict(value, **state.access_status(), context_cache={"age_ms": round(age_ms, 3), "sampled_at": wall_time,
                        "revision": value["context_token"], "source": "main_thread_cache"})
         projected = commands._project_response("context", result, payload)
         projected["context_cache"] = result["context_cache"]
@@ -201,6 +207,15 @@ class BridgeServer:
             self.tasks.stop(host_exiting=host_exiting)
         self._stopping.set()
         self._lease_stop.set()
+        with self._stream_lock:
+            for peer in self._streams:
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        if self._dispatcher is not None:
+            self._dispatcher.deleteLater()
+            self._dispatcher = None
         if self._shutdown_watch is not None:
             window, watcher = self._shutdown_watch
             self._shutdown_watch = None
@@ -253,7 +268,9 @@ class BridgeServer:
                 "session_id": self.session_id, "generation": self.generation,
                 "version": protocol.BRIDGE_VERSION, "pid": os.getpid(),
                 "main_thread": {"status": main_status, "last_tick_age_ms": None if age is None else round(age * 1000, 3)},
-                "capabilities": ["instance_binding_v1", "liveness_v1", "local_diagnostics_v1", "durable_tasks_v1"],
+                "capabilities": ["instance_binding_v1", "liveness_v1", "local_diagnostics_v1", "durable_tasks_v1",
+                                 stream.CAPABILITY],
+                "transport": {"active_streams": len(self._streams), "stream_requests": self._stream_count},
                 "tasks": {"running": self.tasks._running, "queued": len(self.tasks._queue),
                           "blocked_reason": self._blocked_reason,
                           "storage_error": self.tasks.storage_error} if self.tasks else {},
@@ -279,8 +296,20 @@ class BridgeServer:
                 from PySide6 import QtCore
             except ImportError:
                 from PySide2 import QtCore
+            service = self
+
+            class Dispatcher(QtCore.QObject):
+                wake = QtCore.Signal()
+
+                @QtCore.Slot()
+                def drain(self):
+                    service._drain_tasks()
+
+            self._dispatcher = Dispatcher()
+            self._dispatcher.wake.connect(self._dispatcher.drain, QtCore.Qt.QueuedConnection)
+            # Fallback for modal dialogs and missed notifications.
             self._task_timer = QtCore.QTimer()
-            self._task_timer.setInterval(20)
+            self._task_timer.setInterval(100)
             self._task_timer.timeout.connect(self._drain_tasks)
             self._task_timer.start()
             self._watch_host_shutdown(hou, QtCore)
@@ -321,17 +350,38 @@ class BridgeServer:
                 self._blocked_reason = "modal_dialog"
                 return
             self._blocked_reason = None
-            self.tasks.drain_one()
+            # Yield to the UI between bursts. Never re-enter an active cook.
+            deadline = time.monotonic() + 0.004
+            for _ in range(4):
+                if not self.tasks.drain_one() or not self.tasks._queue:
+                    return
+                if self._stopping.is_set() or hou.hipFile.isShuttingDown():
+                    return
+                if QtWidgets.QApplication.activeModalWidget() is not None:
+                    self._blocked_reason = "modal_dialog"
+                    return
+                if time.monotonic() >= deadline:
+                    break
+            self._notify_host()
         except Exception:
             self._event("task_scheduler_error", reason="journal_unavailable")
 
-    def submit_task(self, command, payload, job_id, queue_timeout_ms=15000, operation_id=None):
+    def _notify_host(self):
+        dispatcher = self._dispatcher
+        if dispatcher is not None and not self._stopping.is_set():
+            try:
+                dispatcher.wake.emit()
+            except RuntimeError:
+                # A queued signal can race host shutdown. The receipt still exists.
+                self._event("task_wakeup_deferred", reason="dispatcher_closed")
+
+    def submit_task(self, command, payload, job_id, queue_timeout_ms=15000, operation_id=None, *, inline_read=False):
         write = command in protocol.EDIT_COMMANDS
-        existing = self.tasks.store.get(tasks.normalize_id(job_id))
         can_edit, can_run_python, permission_epoch = state.access_snapshot()
         enabling = command == "edit_mode" and payload.get("enabled") is True
         if (enabling and not can_edit) or (
-            existing is None and write and (not can_edit or (command == "python_submit" and not can_run_python))
+            write and (not can_edit or (command == "python_submit" and not can_run_python))
+            and self.tasks.store.get(tasks.normalize_id(job_id)) is None
         ):
             raise execution.TaskRejected("read_only", "Switch out of read-only mode in the Houdini Bridge panel.")
         scene_epoch = state.scene_epoch()
@@ -351,8 +401,11 @@ class BridgeServer:
                 raise execution.TaskRejected("read_only", "Switch out of read-only mode in the Houdini Bridge panel.")
             if write and (current_epoch != permission_epoch or not edit_now or (command == "python_submit" and not python_now)):
                 raise execution.TaskRejected("permission_changed", "Bridge access changed while this task was queued.")
-        return self.tasks.submit(command, payload, job_id, queue_timeout_ms, guard, operation_id,
-                                 request_payload=request_payload)
+        record = self.tasks.submit(command, payload, job_id, queue_timeout_ms, guard, operation_id,
+                                   request_payload=request_payload, inline_read=inline_read)
+        if record.get("queue_position") == 1:
+            self._notify_host()
+        return record
 
     def _edit_preview_payload(self, request):
         if request.get("session_id") and request["session_id"] != self.session_id:
@@ -414,13 +467,65 @@ class BridgeServer:
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "BlibHouBridge/%s" % protocol.BRIDGE_VERSION
+            streaming = False
 
             def setup(self):
                 super().setup()
                 self.connection.settimeout(3.0)
 
             def do_GET(self):
-                parsed = urlparse(self.path)
+                if self.path == "/stream":
+                    self._upgrade()
+                    return
+                self._get(self.path)
+
+            def _upgrade(self):
+                self.close_connection = True
+                if not _token_matches(self.headers.get("X-Blib-Bridge-Token"), bridge.token):
+                    self.send_error(401)
+                    return
+                if (self.headers.get("Upgrade") != stream.UPGRADE
+                        or self.headers.get("X-Blib-Task-Protocol") != "1"
+                        or self.headers.get("X-Blib-Session-Id") != bridge.session_id
+                        or self.headers.get("X-Blib-Generation") != bridge.generation):
+                    self.send_error(409)
+                    return
+                with bridge._stream_lock:
+                    # Leave capacity for legacy requests, probes and cancellation.
+                    if bridge._stopping.is_set() or len(bridge._streams) >= 16:
+                        self.send_error(503)
+                        return
+                    bridge._streams.add(self.connection)
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(101)
+                    self.send_header("Connection", "Upgrade")
+                    self.send_header("Upgrade", stream.UPGRADE)
+                    self.end_headers()
+                    self.streaming = True
+                    self.connection.settimeout(stream.IDLE_SECONDS)
+                    while not bridge._stopping.is_set():
+                        frame = stream.receive(self.rfile, MAX_BODY_BYTES)
+                        path = frame.get("path")
+                        if not isinstance(path, str) or len(path) > 256:
+                            break
+                        bridge._stream_count += 1
+                        if frame.get("method") == "GET":
+                            self._get(path)
+                        elif frame.get("method") == "POST":
+                            self._post(path, frame.get("body"))
+                        else:
+                            break
+                except (OSError, EOFError, ValueError, RecursionError):
+                    # A broken frame ends the channel, never replay an admitted job.
+                    pass
+                finally:
+                    with bridge._stream_lock:
+                        bridge._streams.discard(self.connection)
+
+            def _get(self, path):
+                parsed = urlparse(path)
                 try:
                     protected = parsed.path == "/diagnostics" or parsed.path.startswith("/tasks")
                     supplied = self.headers.get("X-Blib-Bridge-Token")
@@ -456,7 +561,10 @@ class BridgeServer:
                     self._send(protocol.error_response("", "", "Task evidence is temporarily unavailable.", "task_storage_error"), 503)
 
             def do_POST(self):
-                parsed = urlparse(self.path)
+                self._post(self.path)
+
+            def _post(self, path, body=None):
+                parsed = urlparse(path)
                 if parsed.path not in {"/rpc", "/tasks"} and not (parsed.path.startswith("/tasks/") and parsed.path.endswith("/cancel")):
                     self._send(protocol.error_response("", "", "Not found", code="not_found"), 404)
                     return
@@ -464,7 +572,9 @@ class BridgeServer:
                 request_id, command, operation_id = "", "", ""
                 response, status = None, 200
                 try:
-                    raw = self._read_json()
+                    raw = body if self.streaming else self._read_json()
+                    if not isinstance(raw, dict):
+                        raise protocol.BridgeProtocolError("Request body must be an object.")
                     self._require_token(raw.get("token"))
                     self._require_identity(raw)
                     bridge._guard()
@@ -498,10 +608,12 @@ class BridgeServer:
                                 raise InstanceMismatch("Task submission requires an explicit instance and generation.")
                             job_id = raw.get("job_id") or (request["payload"].get("job_id") if command == "python_submit" else request_id)
                             wait_ms = raw.get("wait_ms", 0 if parsed.path == "/tasks" else 1500)
-                            if type(wait_ms) is not int or not 0 <= wait_ms <= 3000:
-                                raise tasks.TaskError("bad_request", "wait_ms must be an integer from 0 to 3000")
+                            maximum = 30000 if self.streaming else 3000
+                            if type(wait_ms) is not int or not 0 <= wait_ms <= maximum:
+                                raise tasks.TaskError("bad_request", f"wait_ms must be an integer from 0 to {maximum}")
                             bridge.submit_task(command, request["payload"], job_id,
-                                               raw.get("queue_timeout_ms", 15000), operation_id)
+                                               raw.get("queue_timeout_ms", 15000), operation_id,
+                                               inline_read=self.streaming and wait_ms > 0 and raw.get("inline_read") is True)
                             job = bridge.tasks.wait(job_id, wait_ms)
                             response = (protocol.ok_response(request_id, "task_submit", job)
                                         if parsed.path == "/tasks" else tasks.task_response(job))
@@ -569,6 +681,11 @@ class BridgeServer:
 
             def _send(self, payload, status=200):
                 began = time.perf_counter()
+                if self.streaming:
+                    data = stream.encode(payload, stream.MAX_REPLY)
+                    self._serialize_ms = round((time.perf_counter() - began) * 1000, 3)
+                    self.connection.sendall(data)
+                    return True
                 body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 self._serialize_ms = round((time.perf_counter() - began) * 1000, 3)
                 try:

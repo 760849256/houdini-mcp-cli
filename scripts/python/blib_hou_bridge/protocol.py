@@ -11,7 +11,7 @@ import uuid
 from typing import Any
 
 
-BRIDGE_VERSION = "0.3.0a3"
+BRIDGE_VERSION = "0.4.0"
 
 READ_COMMANDS = frozenset(
     {

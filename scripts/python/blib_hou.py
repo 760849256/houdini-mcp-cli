@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_json(response)
         return 0 if response.get("ok", True) else 2
     if args.command == "doctor":
-        response = _doctor(args.session)
+        response = _doctor(args.session, instance=args.instance)
         _print_json(response)
         return 0 if response.get("ok") else 2
 
@@ -2759,10 +2759,20 @@ def _batch_error(code: str, message: str) -> dict:
     }
 
 
-def _doctor(session_path: str | None = None, use_cache: bool = True) -> dict:
+def _doctor(session_path: str | None = None, use_cache: bool = True, *, instance: str | None = None) -> dict:
     timings: list[dict] = []
     started = time.perf_counter()
-    resolved_path = os.path.abspath(session_path) if session_path else str(auth.default_session_path())
+    if session_path and not instance:
+        # Keep diagnostics for explicitly supplied legacy descriptors.
+        resolved_path = os.path.abspath(session_path)
+        session = auth.load_session(session_path)
+    else:
+        try:
+            session = Connection(session_path=session_path, instance=instance)._resolve()
+        except ConnectionError as exc:
+            return {"ok": False, "error": {"code": exc.code, "message": str(exc)},
+                    "candidates": exc.candidates, "checks": [{"name": "instance", "ok": False, "message": str(exc)}]}
+        resolved_path = os.path.abspath(session["descriptor_path"])
     checks = []
     session_exists = os.path.exists(resolved_path)
     checks.append(
@@ -2773,7 +2783,6 @@ def _doctor(session_path: str | None = None, use_cache: bool = True) -> dict:
         }
     )
 
-    session = auth.load_session(session_path)
     timings.append({"stage": "load_session", "command": "local", "ok": session is not None, "duration_ms": round((time.perf_counter() - started) * 1000, 3)})
     session_ok = session is not None
     checks.append(
@@ -2839,6 +2848,7 @@ def _doctor(session_path: str | None = None, use_cache: bool = True) -> dict:
 
 def _safe_session_summary(session: dict) -> dict:
     return {
+        "session_id": auth.session_key(session),
         "host": session.get("host"),
         "port": session.get("port"),
         "pid": session.get("pid"),
